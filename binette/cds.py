@@ -2,6 +2,7 @@ import concurrent.futures as cf
 import gzip
 import logging
 import multiprocessing.pool
+import threading
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,6 +13,9 @@ import pyfastx
 import pyrodigal
 
 logger = logging.getLogger(__name__)
+
+_thread_local = threading.local()
+_process_orf_finder: pyrodigal.GeneFinder | None = None
 
 
 def get_contig_from_cds_name(cds_name: str) -> str:
@@ -39,27 +43,17 @@ def predict(
     :return: A dictionary mapping contig names to predicted genes and a dictionary mapping contig names to coding lengths.
     """
 
-    orf_finder = pyrodigal.GeneFinder(meta="meta")
-
     logger.info(f"Predicting CDS sequences with Pyrodigal using {threads} threads")
+    contig_to_genes: dict[str, list[str]] = {}
+    contig_to_coding_length: dict[str, int | None] = {}
 
-    with multiprocessing.pool.ThreadPool(processes=threads) as pool:
-        contig_and_genes = pool.starmap(
-            predict_genes,
-            ((orf_finder.find_genes, name, seq) for name, seq in contigs_iterator),
-        )
-
-    write_faa(outfaa, contig_and_genes)
-
-    contig_to_genes = {
-        contig_id: [gene.translate() for gene in pyrodigal_genes]
-        for contig_id, pyrodigal_genes in contig_and_genes
-    }
-
-    contig_to_coding_length = {
-        contig_id: get_contig_coding_len(pyrodigal_genes, len(pyrodigal_genes.sequence))
-        for contig_id, pyrodigal_genes in contig_and_genes
-    }
+    with gzip.open(outfaa, "wt") as fl:
+        for contig_id, translations, coding_length in _predict_contigs(
+            contigs_iterator, threads
+        ):
+            contig_to_genes[contig_id] = translations
+            contig_to_coding_length[contig_id] = coding_length
+            _write_translations(fl, contig_id, translations)
 
     return contig_to_genes, contig_to_coding_length
 
@@ -82,22 +76,66 @@ def get_contig_coding_len(
     return np.sum(conding_base_mask)
 
 
-def predict_genes(find_genes, name, seq) -> tuple[str, pyrodigal.Genes]:
-    return (name, find_genes(seq))
+def _init_process_orf_finder() -> None:
+    global _process_orf_finder
+    _process_orf_finder = pyrodigal.GeneFinder(meta="meta")
 
 
-def write_faa(outfaa: str, contig_to_genes: list[tuple[str, pyrodigal.Genes]]) -> None:
-    """
-    Write predicted protein sequences to a FASTA file.
+def _get_thread_orf_finder() -> pyrodigal.GeneFinder:
+    if not hasattr(_thread_local, "orf_finder"):
+        _thread_local.orf_finder = pyrodigal.GeneFinder(meta="meta")
+    return _thread_local.orf_finder
 
-    :param outfaa: The output file path for predicted protein sequences (in FASTA format).
-    :param contig_to_genes: A dictionary mapping contig names to predicted genes.
 
-    """
-    logger.info("Writing predicted protein sequences")
-    with gzip.open(outfaa, "wt") as fl:
-        for contig_id, genes in contig_to_genes:
-            genes.write_translations(fl, contig_id)
+def _predict_contig_genes(name: str, seq: str) -> tuple[str, list[str], int | None]:
+    orf_finder = _get_thread_orf_finder()
+    genes = orf_finder.find_genes(seq)
+    translations = [gene.translate() for gene in genes]
+    coding_length = get_contig_coding_len(genes, len(genes.sequence))
+    return name, translations, coding_length
+
+
+def _predict_contig_genes_process(
+    contig: tuple[str, str],
+) -> tuple[str, list[str], int | None]:
+    name, seq = contig
+    if _process_orf_finder is None:
+        _init_process_orf_finder()
+    genes = _process_orf_finder.find_genes(seq)
+    translations = [gene.translate() for gene in genes]
+    coding_length = get_contig_coding_len(genes, len(genes.sequence))
+    return name, translations, coding_length
+
+
+def _predict_contigs(
+    contigs_iterator: Iterator,
+    threads: int,
+) -> Iterator[tuple[str, list[str], int | None]]:
+    if threads <= 1:
+        for name, seq in contigs_iterator:
+            yield _predict_contig_genes(name, seq)
+        return
+
+    logger.info(
+        "Using process-based parallelism for CDS prediction to fully utilize CPU cores"
+    )
+    with cf.ProcessPoolExecutor(
+        max_workers=threads,
+        initializer=_init_process_orf_finder,
+    ) as executor:
+        for result in executor.map(
+            _predict_contig_genes_process,
+            contigs_iterator,
+            chunksize=1,
+        ):
+            yield result
+
+
+def _write_translations(
+    handle: gzip.GzipFile, contig_id: str, translations: list[str]
+) -> None:
+    for idx, seq in enumerate(translations, start=1):
+        handle.write(f">{contig_id}_{idx}\n{seq}\n")
 
 
 def is_nucleic_acid(sequence: str) -> bool:
